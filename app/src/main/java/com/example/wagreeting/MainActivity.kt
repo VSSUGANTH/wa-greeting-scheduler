@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlarmManager
 import android.app.DatePickerDialog
-import android.app.PendingIntent
 import android.app.TimePickerDialog
 import android.content.Context
 import android.content.Intent
@@ -28,60 +27,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import org.json.JSONArray
-import org.json.JSONObject
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import java.text.SimpleDateFormat
 import java.util.*
-
-data class SelectedContact(val name: String, val phone: String)
-
-private fun saveState(
-    context: Context,
-    message: String,
-    contacts: List<SelectedContact>,
-    sentPhones: Set<String>,
-    scheduledMillis: Long
-) {
-    val arr = JSONArray()
-    contacts.forEach { c ->
-        arr.put(JSONObject().apply {
-            put("name", c.name)
-            put("phone", c.phone)
-        })
-    }
-    val prefs = context.getSharedPreferences(GreetingHelper.PREFS_NAME, Context.MODE_PRIVATE)
-    prefs.edit()
-        .putString(GreetingHelper.KEY_MESSAGE, message)
-        .putString(GreetingHelper.KEY_CONTACTS, arr.toString())
-        .putStringSet(GreetingHelper.KEY_SENT, sentPhones)
-        .putLong(GreetingHelper.KEY_TIME, scheduledMillis)
-        .apply()
-}
-
-private fun loadContacts(context: Context): List<SelectedContact> {
-    val prefs = context.getSharedPreferences(GreetingHelper.PREFS_NAME, Context.MODE_PRIVATE)
-    val raw = prefs.getString(GreetingHelper.KEY_CONTACTS, null) ?: return emptyList()
-    return try {
-        val arr = JSONArray(raw)
-        buildList {
-            for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
-                add(SelectedContact(obj.optString("name"), obj.optString("phone")))
-            }
-        }
-    } catch (_: Exception) {
-        emptyList()
-    }
-}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        GreetingHelper.ensureNotificationChannel(this)
+        GreetingQueue.ensureNotificationChannel(this)
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    SchedulerScreen()
+                    SchedulerScreen(activity = this)
                 }
             }
         }
@@ -89,36 +47,67 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun SchedulerScreen() {
+fun SchedulerScreen(activity: ComponentActivity) {
     val context = LocalContext.current
-    val prefs = remember { context.getSharedPreferences(GreetingHelper.PREFS_NAME, Context.MODE_PRIVATE) }
 
-    var message by remember {
-        mutableStateOf(
-            prefs.getString(GreetingHelper.KEY_MESSAGE, null)
-                ?: "Wishing you a very Happy New Year 2027! May this year bring you health, happiness, and success."
-        )
-    }
-    var contacts by remember { mutableStateOf(loadContacts(context)) }
-    var sentPhones by remember {
-        mutableStateOf(prefs.getStringSet(GreetingHelper.KEY_SENT, emptySet())?.toSet() ?: emptySet())
-    }
+    var message by remember { mutableStateOf(GreetingQueue.loadMessage(context)) }
+    var contacts by remember { mutableStateOf(GreetingQueue.loadContacts(context)) }
     val initialMillis = remember {
-        val saved = prefs.getLong(GreetingHelper.KEY_TIME, 0L)
+        val saved = GreetingQueue.loadTime(context)
         if (saved > System.currentTimeMillis()) saved
-        else Calendar.getInstance().apply { set(2027, Calendar.JANUARY, 1, 0, 0, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis
+        else Calendar.getInstance().apply {
+            set(2027, Calendar.JANUARY, 1, 0, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
     }
     val calendar = remember { Calendar.getInstance().apply { timeInMillis = initialMillis } }
     var scheduledMillis by remember { mutableStateOf(initialMillis) }
     var dateTimeText by remember {
         mutableStateOf(SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(initialMillis)))
     }
+
+    var accessibilityOk by remember { mutableStateOf(GreetingQueue.isAccessibilityEnabled(context)) }
+    var exactAlarmOk by remember {
+        mutableStateOf(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (context.getSystemService(Context.ALARM_SERVICE) as AlarmManager).canScheduleExactAlarms()
+            } else true
+        )
+    }
+    var notifOk by remember {
+        mutableStateOf(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            } else true
+        )
+    }
+
     var showManualDialog by remember { mutableStateOf(false) }
     var manualName by remember { mutableStateOf("") }
     var manualPhone by remember { mutableStateOf("") }
+    var showDisclosureDialog by remember { mutableStateOf(false) }
+
+    fun refreshStatus() {
+        accessibilityOk = GreetingQueue.isAccessibilityEnabled(context)
+        exactAlarmOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (context.getSystemService(Context.ALARM_SERVICE) as AlarmManager).canScheduleExactAlarms()
+        } else true
+        notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else true
+        contacts = GreetingQueue.loadContacts(context)
+    }
+
+    DisposableEffect(activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) refreshStatus()
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
+    }
 
     fun persist() {
-        saveState(context, message, contacts, sentPhones, scheduledMillis)
+        GreetingQueue.saveDraft(context, message, contacts, scheduledMillis)
     }
 
     val phonePicker = rememberLauncherForActivityResult(
@@ -140,22 +129,43 @@ fun SchedulerScreen() {
                 if (cursor.moveToFirst()) {
                     val name = cursor.getString(0) ?: "Contact"
                     val number = cursor.getString(1) ?: return@use
-                    val normalized = GreetingHelper.normalizePhone(number)
-                    if (contacts.none { GreetingHelper.normalizePhone(it.phone) == normalized }) {
+                    val normalized = GreetingQueue.normalizePhone(number)
+                    if (contacts.none { GreetingQueue.normalizePhone(it.phone) == normalized }) {
                         contacts = contacts + SelectedContact(name, number)
                         persist()
                     }
                 }
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             Toast.makeText(context, "Could not read selected number", Toast.LENGTH_SHORT).show()
         }
     }
 
-    val notifPermissionLauncher = rememberLauncherForActivityResult(
+    val notifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) {
-        scheduleExactGreeting(context, scheduledMillis, contacts, message)
+    ) { granted ->
+        notifOk = granted
+    }
+
+    if (showDisclosureDialog) {
+        AlertDialog(
+            onDismissRequest = { showDisclosureDialog = false },
+            title = { Text("Accessibility Permission") },
+            text = {
+                Text(
+                    "WA Greeting Scheduler uses Accessibility Service ONLY to tap the Send button inside WhatsApp / WhatsApp Business when your scheduled timer fires.\n\nNo messages, contacts, or personal data are read, stored, or sent off your device."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDisclosureDialog = false
+                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }) { Text("Open Settings") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDisclosureDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 
     if (showManualDialog) {
@@ -180,29 +190,47 @@ fun SchedulerScreen() {
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val clean = GreetingHelper.normalizePhone(manualPhone)
+                    val clean = GreetingQueue.normalizePhone(manualPhone)
                     if (clean.length < 10) {
                         Toast.makeText(context, "Enter a valid phone number", Toast.LENGTH_SHORT).show()
                     } else {
-                        if (contacts.none { GreetingHelper.normalizePhone(it.phone) == clean }) {
-                            contacts = contacts + SelectedContact(
-                                manualName.ifBlank { manualPhone },
-                                manualPhone
-                            )
+                        if (contacts.none { GreetingQueue.normalizePhone(it.phone) == clean }) {
+                            contacts = contacts + SelectedContact(manualName.ifBlank { manualPhone }, manualPhone)
                             persist()
                         }
                         manualName = ""
                         manualPhone = ""
                         showManualDialog = false
                     }
-                }) {
-                    Text("Add")
-                }
+                }) { Text("Add") }
             },
             dismissButton = {
                 TextButton(onClick = { showManualDialog = false }) { Text("Cancel") }
             }
         )
+    }
+
+    fun triggerSchedule(targetMillis: Long, label: String) {
+        if (contacts.isEmpty()) {
+            Toast.makeText(context, "Add at least one contact first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!accessibilityOk) {
+            Toast.makeText(context, "Enable Accessibility Service first", Toast.LENGTH_LONG).show()
+            showDisclosureDialog = true
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notifOk) {
+            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val ok = GreetingQueue.scheduleMainAlarm(context, targetMillis, contacts, message)
+        if (!ok) {
+            Toast.makeText(context, "Allow 'Alarms & reminders', then tap Schedule again", Toast.LENGTH_LONG).show()
+            context.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM))
+        } else {
+            contacts = GreetingQueue.loadContacts(context)
+            Toast.makeText(context, label, Toast.LENGTH_LONG).show()
+        }
     }
 
     Column(
@@ -211,14 +239,28 @@ fun SchedulerScreen() {
             .statusBarsPadding()
             .navigationBarsPadding()
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Text("WA Greeting Scheduler", style = MaterialTheme.typography.titleLarge)
-        Text(
-            "Play Protect-safe: sends exact-time alerts so you can tap Send in WhatsApp with zero risky permissions.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+        Text("WA Greeting Scheduler v3.0", style = MaterialTheme.typography.titleLarge)
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    "Accessibility (Zero-Tap): ${if (accessibilityOk) "READY" else "OFF"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (accessibilityOk) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                )
+                Text(
+                    "Exact Alarms: ${if (exactAlarmOk) "READY" else "NEEDED"}  |  Notifications: ${if (notifOk) "READY" else "NEEDED"}",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    "Tip: Keep screen unlocked at the scheduled time for hands-free sending.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
 
         OutlinedTextField(
             value = message,
@@ -234,7 +276,7 @@ fun SchedulerScreen() {
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Button(
                 onClick = {
@@ -284,7 +326,6 @@ fun SchedulerScreen() {
         }
 
         Text("Scheduled for: $dateTimeText", style = MaterialTheme.typography.bodyMedium)
-
         HorizontalDivider()
 
         if (contacts.isEmpty()) {
@@ -296,35 +337,16 @@ fun SchedulerScreen() {
             }
         } else {
             LazyColumn(modifier = Modifier.weight(1f)) {
-                items(contacts, key = { GreetingHelper.normalizePhone(it.phone) }) { contact ->
-                    val normalized = GreetingHelper.normalizePhone(contact.phone)
-                    val isSent = sentPhones.contains(normalized)
+                items(contacts, key = { GreetingQueue.normalizePhone(it.phone) }) { contact ->
+                    val norm = GreetingQueue.normalizePhone(contact.phone)
                     ListItem(
-                        headlineContent = {
-                            Text(if (isSent) "${contact.name} (Opened)" else contact.name)
-                        },
-                        supportingContent = { Text(contact.phone) },
+                        headlineContent = { Text(contact.name) },
+                        supportingContent = { Text("${contact.phone}  •  ${contact.status}") },
                         trailingContent = {
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                FilledTonalButton(onClick = {
-                                    sentPhones = sentPhones + normalized
-                                    persist()
-                                    try {
-                                        context.startActivity(GreetingHelper.buildWhatsAppIntent(context, contact.phone, message))
-                                    } catch (_: Exception) {
-                                        Toast.makeText(context, "WhatsApp not installed", Toast.LENGTH_SHORT).show()
-                                    }
-                                }) {
-                                    Text(if (isSent) "Again" else "Send")
-                                }
-                                TextButton(onClick = {
-                                    contacts = contacts.filterNot { GreetingHelper.normalizePhone(it.phone) == normalized }
-                                    sentPhones = sentPhones - normalized
-                                    persist()
-                                }) {
-                                    Text("X")
-                                }
-                            }
+                            TextButton(onClick = {
+                                contacts = contacts.filterNot { GreetingQueue.normalizePhone(it.phone) == norm }
+                                persist()
+                            }) { Text("X") }
                         }
                     )
                     HorizontalDivider()
@@ -332,59 +354,55 @@ fun SchedulerScreen() {
             }
         }
 
-        Button(
-            onClick = {
-                if (contacts.isEmpty()) {
-                    Toast.makeText(context, "Add at least one contact", Toast.LENGTH_SHORT).show()
-                    return@Button
-                }
-                if (scheduledMillis <= System.currentTimeMillis()) {
-                    Toast.makeText(context, "Please pick a future date & time", Toast.LENGTH_SHORT).show()
-                    return@Button
-                }
-                sentPhones = emptySet()
-                persist()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                ) {
-                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                } else {
-                    scheduleExactGreeting(context, scheduledMillis, contacts, message)
-                }
-            },
-            modifier = Modifier.fillMaxWidth()
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("Schedule Reminder (${contacts.size} contacts)")
+            OutlinedButton(
+                onClick = { showDisclosureDialog = true },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(if (accessibilityOk) "Accessibility OK" else "1. Enable Service")
+            }
+            OutlinedButton(
+                onClick = {
+                    GreetingQueue.cancelAll(context)
+                    Toast.makeText(context, "Scheduled alarm cancelled", Toast.LENGTH_SHORT).show()
+                }
+            ) {
+                Text("Cancel")
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = {
+                    triggerSchedule(
+                        System.currentTimeMillis() + 10_000L,
+                        "Test firing in 10 seconds! Stay unlocked."
+                    )
+                }
+            ) {
+                Text("Test 10s")
+            }
+            Button(
+                onClick = {
+                    if (scheduledMillis <= System.currentTimeMillis()) {
+                        Toast.makeText(context, "Pick a future date & time", Toast.LENGTH_SHORT).show()
+                        return@Button
+                    }
+                    triggerSchedule(
+                        scheduledMillis,
+                        "Zero-tap greeting scheduled for $dateTimeText"
+                    )
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("2. Schedule (${contacts.size})")
+            }
         }
     }
-}
-
-fun scheduleExactGreeting(
-    context: Context,
-    triggerAtMillis: Long,
-    contacts: List<SelectedContact>,
-    message: String
-) {
-    val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !alarmManager.canScheduleExactAlarms()) {
-        Toast.makeText(context, "Allow 'Alarms & reminders', then tap Schedule again", Toast.LENGTH_LONG).show()
-        context.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM))
-        return
-    }
-
-    val intent = Intent(context, AlarmReceiver::class.java).apply {
-        putStringArrayListExtra("names", ArrayList(contacts.map { it.name }))
-        putStringArrayListExtra("phones", ArrayList(contacts.map { it.phone }))
-        putExtra("message", message)
-    }
-
-    val pendingIntent = PendingIntent.getBroadcast(
-        context,
-        1001,
-        intent,
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-    )
-
-    alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
-    Toast.makeText(context, "Reminder scheduled successfully!", Toast.LENGTH_LONG).show()
 }
